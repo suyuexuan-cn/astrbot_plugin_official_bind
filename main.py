@@ -184,7 +184,7 @@ class _DedupFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "yuexuan",
     "QQ 官方机器人 ⇄ OneBot v11：身份绑定/数据迁移 + 同群双 bot 接收去重与回复转发",
-    "2.5.0",
+    "2.5.1",
 )
 class OfficialBindPlugin(Star):
     """身份绑定 + 双 bot 同群桥接（官方端发码，非官方端收码并统一回复出口）。"""
@@ -1955,6 +1955,51 @@ class OfficialBindPlugin(Star):
     # ------------------------------------------------------------------
     # 发送前钩子：双 bot 同群时把非官方 bot 的群回复改由官方 bot 发出
     # ------------------------------------------------------------------
+
+    @filter.on_decorating_result(priority=5)
+    async def takeover_interaction_media(self, event: AstrMessageEvent):
+        """按钮交互回复：核心 Interaction 分支会丢弃媒体，并用空 markdown 发送而失败。
+
+        这里在核心之前接管：把纯媒体（或媒体+文字）的交互回复用 msg_type=7 直接发出去；
+        发送成功或失败都清空原链，避免核心再发一次必然失败的 markdown=None/msg_type=2。
+        """
+        if not self._forward_enabled():
+            return
+        if event.get_platform_name() not in self._official_type_names():
+            return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if raw is None or type(raw).__name__ != "Interaction":
+            return
+        result = event.get_result()
+        if result is None or not result.chain:
+            return
+
+        # 只接管含媒体的交互回复；纯文字交互回复交给核心正常处理。
+        media = [c for c in result.chain if isinstance(c, (Image, Record))]
+        if not media:
+            return
+
+        chain = self._convert_chain(result.chain)
+        umo = event.unified_msg_origin
+        ok = False
+        try:
+            if chain is not None:
+                # 交互自身的 message_id 即被动回复凭据（interaction.id）。
+                self._remember_official_msg_id(event)
+                ok = await self._send_official_with_priority(umo, chain)
+        except BaseException as e:  # noqa: BLE001 接管失败也必须清链，避免二次报错
+            logger.warning(f"[official_bind] 交互回复接管发送失败: {e}")
+            ok = False
+
+        # 无论成败都清空：核心的交互分支发不出媒体，再发一次只会报「无效 markdown」。
+        result.chain = []
+        if ok:
+            self._stats["forwarded"] += 1
+            logger.info(
+                f"[official_bind] 交互回复媒体已由官方 bot 发出（msg_type=7）-> {umo}"
+            )
+        else:
+            self._note_skip("交互回复媒体发送失败，已跳过避免报错", umo)
 
     @filter.on_decorating_result(priority=10)
     async def forward_group_reply(self, event: AstrMessageEvent):
