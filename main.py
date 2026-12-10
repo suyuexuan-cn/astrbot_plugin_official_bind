@@ -80,6 +80,15 @@ BUILTIN_IGNORED_SENDERS = frozenset()  # 官方 bot 的 OneBot UIN 由配置/自
 
 DEDUP_PRIORITY = 9999  # 必须高于所有业务 handler，才能在最早期拦下重复事件
 
+# call_action 中的发送类 action（其余 get_* 等查询照常放行）
+_SEND_ACTIONS = frozenset({
+    "send_group_msg",
+    "send_private_msg",
+    "send_msg",
+    "send_group_forward_msg",
+    "send_private_forward_msg",
+})
+
 # 平台补丁登记表：key 为对象 id，插件重载时只替换 plugin 引用，不重复套娃
 _COMMIT_PATCHES: dict[int, dict] = {}
 _SEND_PATCHES: dict[int, dict] = {}
@@ -184,7 +193,7 @@ class _DedupFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "yuexuan",
     "QQ 官方机器人 ⇄ OneBot v11：身份绑定/数据迁移 + 同群双 bot 接收去重与回复转发",
-    "2.5.1",
+    "2.6.2",
 )
 class OfficialBindPlugin(Star):
     """身份绑定 + 双 bot 同群桥接（官方端发码，非官方端收码并统一回复出口）。"""
@@ -1130,11 +1139,10 @@ class OfficialBindPlugin(Star):
         return True
 
     def _install_send_guard(self, platform) -> bool:
-        """包装 aiocqhttp 客户端的 send_group_msg。
+        """包装 aiocqhttp 客户端的全部发送出口，统一改由官方 bot 代发。
 
-        gscore_adapter 这类插件为了拿 message_id 会绕过 AstrBot 的发送管线，
-        直接 `bot.send_group_msg(...)`，on_decorating_result 钩子看不到它们。
-        这里在协议端出口再兜一层：双 bot 群里一律改由官方 bot 代发，失败退回。
+        覆盖：send_group_msg / send_private_msg / send_msg / call_action 中的发送类 action
+        （gscore_adapter 等插件会直接调协议 API 发包，绕过 on_decorating_result）。
         """
         try:
             if platform.meta().name != "aiocqhttp":
@@ -1148,84 +1156,154 @@ class OfficialBindPlugin(Star):
         key = id(bot)
         rec = _SEND_PATCHES.get(key)
         if rec is not None:
-            rec["plugin"] = self
-            return False
-
-        orig = getattr(bot, "send_group_msg", None)
-        if orig is None:
-            return False
-
-        async def _send_group_msg(*args, **kwargs):
-            rec2 = _SEND_PATCHES.get(key)
-            plugin = rec2.get("plugin") if rec2 else None
-            if plugin is not None:
+            # 重载后模块级 _SEND_PATCHES 可能残留旧记录；旧 wrapper 闭包仍指向
+            # 旧实例，直接复用会导致「看似已挂载、实际跑旧行为」。这里先卸掉
+            # 旧包装，再按当前代码重新挂一次。
+            old = rec.get("patcher") or {}
+            for name, wrapper in old.items():
+                orig = getattr(wrapper, "_official_bind_orig", None)
                 try:
-                    handled = await plugin._try_forward_direct_group_send(
-                        kwargs, args
-                    )
-                except BaseException as e:  # noqa: BLE001 兜底失败必须退回原路径
-                    logger.warning(
-                        f"[official_bind] 直发兜底异常，退回原路径: {e}"
-                    )
-                    handled = None
-                if handled is not None:
-                    return handled
-            # 退回时走 bot 的“当前”属性：后加载的插件（如 send_blocker）可能包在我们
-            # 外层，直接调闭包里的 orig 会绕过它的拦截。
-            current = getattr(bot, "send_group_msg", None)
-            if current is not None and current is not _send_group_msg:
-                return await current(*args, **kwargs)
-            return await orig(*args, **kwargs)
+                    if orig is not None and getattr(bot, name, None) is wrapper:
+                        setattr(bot, name, orig)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+            _SEND_PATCHES.pop(key, None)
 
-        try:
-            bot.send_group_msg = _send_group_msg
-        except BaseException as e:  # noqa: BLE001 挂不上就退化为只管管线内回复
-            logger.warning(f"[official_bind] 无法挂载直发兜底: {e}")
+        patched: dict[str, object] = {}
+
+        def _wrap(kind: str, name: str) -> None:
+            """kind: group / private / any / action"""
+            orig = getattr(bot, name, None)
+            # 插件重载后，bot 上可能还挂着「上一个模块实例」的包装函数，它带
+            # _official_bind_patched 标记。此时不能直接跳过，否则新实例永远包不上；
+            # 应取回它保存的原始方法，重新包装一层。
+            while orig is not None and getattr(orig, "_official_bind_patched", False):
+                orig = getattr(orig, "_official_bind_orig", None)
+            if orig is None:
+                return
+                return
+
+            if kind == "action":
+
+                async def wrapper(*args, _orig=orig, **kwargs):
+                    rec2 = _SEND_PATCHES.get(key)
+                    plugin = rec2.get("plugin") if rec2 else None
+                    action = str(kwargs.get("action") or (args[0] if args else ""))
+                    if plugin is not None and action in _SEND_ACTIONS:
+                        try:
+                            handled = await plugin._try_forward_direct_send(
+                                action, kwargs
+                            )
+                        except BaseException as e:  # noqa: BLE001 兜底失败退回
+                            logger.warning(f"[official_bind] 直发兜底异常，退回原路径: {e}")
+                            handled = None
+                        if handled is not None:
+                            return handled
+                    return await _orig(*args, **kwargs)
+
+            else:
+
+                async def wrapper(*args, _orig=orig, _kind=kind, _name=name, **kwargs):
+                    rec2 = _SEND_PATCHES.get(key)
+                    plugin = rec2.get("plugin") if rec2 else None
+                    if plugin is not None:
+                        try:
+                            handled = await plugin._try_forward_direct_send(
+                                _kind, kwargs, args
+                            )
+                        except BaseException as e:  # noqa: BLE001 兜底失败退回
+                            logger.warning(f"[official_bind] 直发兜底异常，退回原路径: {e}")
+                            handled = None
+                        if handled is not None:
+                            return handled
+                        # 退回时走 bot 当前属性，避免绕过外层包装
+                        current = getattr(bot, _name, None)
+                        if current is not None and current is not wrapper:
+                            return await current(*args, **kwargs)
+                    return await _orig(*args, **kwargs)
+
+            wrapper._official_bind_patched = True  # type: ignore[attr-defined]
+            wrapper._official_bind_orig = orig  # type: ignore[attr-defined]
+            try:
+                setattr(bot, name, wrapper)
+                patched[name] = wrapper
+            except BaseException as e:  # noqa: BLE001 挂不上就少一层保护
+                logger.warning(f"[official_bind] 无法挂载 {name}: {e}")
+
+        _wrap("group", "send_group_msg")
+        _wrap("private", "send_private_msg")
+        _wrap("any", "send_msg")
+        _wrap("action", "call_action")
+
+        if not patched:
             return False
         _SEND_PATCHES[key] = {
             "bot": bot,
-            "orig": orig,
-            "wrapper": _send_group_msg,
+            "patcher": patched,
             "plugin": self,
         }
-        logger.info("[official_bind] 已在协议端挂载直发兜底")
+        logger.info(
+            "[official_bind] 已在协议端挂载直发兜底：" + "、".join(patched)
+        )
         return True
 
-    async def _try_forward_direct_group_send(self, kwargs, args):
-        """拦截一次直发；成功代发返回伪回执，退回则返回 None（调用原方法）。"""
+    async def _try_forward_direct_send(self, kind: str, kwargs, args=()):
+        """拦截一次协议端直发，改由官方 bot 发送。成功返回伪回执，退回返回 None。"
+
+        kind: group / private / any / forward
+        """
         if not self._forward_enabled() or not self._intercept_direct_sends():
             return None
         if _FORWARD_GUARD.get():
             return None  # 正在代发中，避免自己转发给自己
 
-        group_id = kwargs.get("group_id")
-        if group_id is None and args:
-            group_id = args[0]
-        group_id = str(group_id or "")
-        if not group_id.isdigit():
-            return None
-
-        new_umo = self._group_umo_by_qq_group(group_id)
-        if not new_umo:
-            return None
+        action = kind if kind in _SEND_ACTIONS else ""
+        if action:
+            kind = "forward" if "forward" in action else (
+                "private" if "private" in action else "group"
+            )
 
         message = kwargs.get("message")
         if message is None and len(args) > 1:
             message = args[1]
+        # OneBot 的合并转发参数名是 messages（不是 message）
+        if message is None:
+            message = kwargs.get("messages")
+
+        # 合并转发：官方端无法呈现，拆成普通消息逐条发送
+        if kind == "forward" or (isinstance(message, dict) and message.get("type") == "node"):
+            return await self._forward_as_plain(kwargs, message)
+
+        umo = None
+        if kind in ("group", "any"):
+            gid = kwargs.get("group_id")
+            if gid is None and args:
+                gid = args[0]
+            gid = str(gid or "")
+            if gid.isdigit():
+                umo = self._group_umo_by_qq_group(gid)
+        if umo is None and kind in ("private", "any"):
+            uid = kwargs.get("user_id")
+            if uid is not None:
+                umo = self._user_umo_by_qq_user(str(uid))
+        if not umo:
+            return None
+
         chain = _onebot_to_chain(message)
         if chain is None:
             return None
+        return await self._deliver_chain_official(umo, chain)
 
+    async def _deliver_chain_official(self, umo: str, chain):
+        """把消息链交给官方 bot 发送；返回伪回执或 None（退回原路径）。"""
         plain = chain.get_plain_text()
         norm = self._norm_text(plain)
-        if norm and self._was_recently_forwarded(group_id, norm):
+        if norm and self._was_recently_forwarded(umo, norm):
             self._stats["direct_deduped"] += 1
             return {"status": "ok", "retcode": 0}
 
-        if not self._official_ready(new_umo):
-            self._note_skip(
-                "官方端未就绪（直发兜底）", f"QQ-onebot-1:GroupMessage:{group_id}"
-            )
+        if not self._official_ready(umo):
+            self._note_skip("官方端未就绪（直发兜底）", umo)
             return None
 
         out = self._convert_chain(chain.chain)
@@ -1234,7 +1312,7 @@ class OfficialBindPlugin(Star):
 
         token = _FORWARD_GUARD.set(True)
         try:
-            ok = await self._send_official_with_priority(new_umo, out)
+            ok = await self._send_official_with_priority(umo, out)
         except BaseException as e:  # noqa: BLE001 代发异常必须退回原路径
             self._stats["direct_fallback"] += 1
             logger.warning(f"[official_bind] 直发兜底转发失败，退回原路径: {e}")
@@ -1246,14 +1324,88 @@ class OfficialBindPlugin(Star):
             self._stats["direct_fallback"] += 1
             return None
 
-        self._record_forwarded_text(group_id, plain)
-        self._record_echo(f"aiocqhttp:GroupMessage:{group_id}", plain)
+        self._record_forwarded_text(umo, plain)
+        self._record_echo(umo, plain)
+        self._stats["direct_forwarded"] += 1
+        logger.info(f"[official_bind] 直发消息已由官方 bot 代发 -> {umo}")
+        return {"status": "ok", "retcode": 0}
+
+    @staticmethod
+    def _node_chain(node) -> MessageChain | None:
+        """把一个转发节点还原成消息链：文本与图片都保留，其它段丢弃。"""
+        if not isinstance(node, dict):
+            return None
+        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        inner = data.get("content") or node.get("content") or []
+        if isinstance(inner, str):
+            inner = [{"type": "text", "data": {"text": inner}}]
+        out: list = []
+        for seg in inner:
+            if not isinstance(seg, dict):
+                continue
+            sd = seg.get("data") or {}
+            st = str(seg.get("type") or "")
+            if st == "text":
+                text = str(sd.get("text") or "")
+                if text.strip():
+                    out.append(Plain(text))
+            elif st == "image":
+                # OneBot image 段：file 可能是 URL 或 base64://，官方适配器会自行上传
+                file = str(sd.get("file") or sd.get("url") or "")
+                if file:
+                    out.append(Image(file=file))
+        return MessageChain(chain=out) if out else None
+
+    async def _forward_as_plain(self, kwargs, message):
+        """合并转发无法在官方端呈现，拆成若干条普通消息逐条发送。"""
+        umo = None
+        gid = kwargs.get("group_id")
+        if gid is not None and str(gid).isdigit():
+            umo = self._group_umo_by_qq_group(str(gid))
+        if umo is None:
+            uid = kwargs.get("user_id")
+            if uid is not None:
+                umo = self._user_umo_by_qq_user(str(uid))
+        if not umo:
+            return None
+
+        # OneBot 合并转发：{"messages": [node_dict, ...]}
+        nodes = []
+        if isinstance(message, dict):
+            nodes = message.get("messages") or message.get("content") or []
+        elif isinstance(message, list):
+            nodes = message
+
+        sent = 0
+        for node in nodes or []:
+            chain = self._node_chain(node)
+            if chain is None:
+                continue
+            try:
+                if await self._send_official_with_priority(umo, chain):
+                    sent += 1
+                await asyncio.sleep(0.3)  # 拆分后逐条发，降低频控风险
+            except BaseException as ex:  # noqa: BLE001 单条失败不影响其余
+                logger.warning(f"[official_bind] 合并转发拆分发送失败: {ex}")
+
+        if sent == 0:
+            return None
         self._stats["direct_forwarded"] += 1
         logger.info(
-            f"[official_bind] 群 {group_id} 的直发消息已由官方 bot 代发 -> {new_umo}"
+            f"[official_bind] 合并转发已拆分为 {sent}/{len(nodes or [])} 条，"
+            f"由官方 bot 发出 -> {umo}"
         )
-        # 不带 message_id：上层拿不到可撤回 id，也就不会去撤回官方 bot 的消息
         return {"status": "ok", "retcode": 0}
+
+    def _user_umo_by_qq_user(self, qq: str) -> str | None:
+        """按 QQ 号在 members.users 里找官方私聊 umo。"""
+        for u in list(self._users):
+            if str(u.get("qq_user_id") or "") != qq:
+                continue
+            src = str(u.get("source_umo") or "")
+            if src:
+                return self._resolve_official_umo(src)
+        return None
 
     def _group_umo_by_qq_group(self, group_id: str) -> str | None:
         group_id = str(group_id or "")

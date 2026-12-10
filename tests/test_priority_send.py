@@ -67,9 +67,25 @@ def test_streaming_result_guard():
     assert p._is_streaming_result(R(None)) is False
     print("PASS test_streaming_result_guard")
 
+def test_node_chain_keeps_image():
+    """合并转发拆段时，节点里的图片不能被丢弃。"""
+    p = make()
+    chain = p._node_chain(
+        {"type": "node", "data": {"content": [
+            {"type": "text", "data": {"text": "扫码登录"}},
+            {"type": "image", "data": {"file": "base64://AAAA"}},
+        ]}}
+    )
+    assert chain is not None
+    kinds = [type(c).__name__ for c in chain.chain]
+    assert any("Plain" in k for k in kinds), kinds
+    assert any("Image" in k for k in kinds), kinds
+    print("PASS test_node_chain_keeps_image")
+
 if __name__ == "__main__":
     test_per_group_msg_id()
     test_window()
     test_onebot_at_official_yields()
     test_streaming_result_guard()
+    test_node_chain_keeps_image()
     print("ALL PRIORITY TESTS PASSED")

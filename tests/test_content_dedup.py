@@ -72,7 +72,11 @@ _stub("astrbot.api", AstrBotConfig=dict, logger=types.SimpleNamespace(
     warning=lambda *a, **k: None, error=lambda *a, **k: None,
 ))
 _stub("astrbot.api.event", AstrMessageEvent=object, MessageChain=_MessageChain, filter=_Filter)
-_stub("astrbot.api.message_components", At=_At, Image=object, Node=object,
+class _Image:
+    def __init__(self, file="", **kw):
+        self.file = file
+
+_stub("astrbot.api.message_components", At=_At, Image=_Image, Node=object,
       Plain=_Plain, Record=object, Reply=object)
 _stub("astrbot.api.star", Context=object, Star=object, StarTools=object, register=lambda *a, **k: (lambda c: c))
 
